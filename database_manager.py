@@ -1,7 +1,10 @@
+
 import sqlite3
 import datetime
 import logging
 import sys
+import threading
+import queue
 
 # Setup logging
 logger = logging.getLogger()
@@ -15,13 +18,17 @@ logger.setLevel(logging.INFO)
 class DatabaseManager:
     def __init__(self, db_name="crypto_data.db"):
         self.db_name = db_name
-        self.conn = sqlite3.connect(self.db_name)
+        self.conn = sqlite3.connect(self.db_name, check_same_thread=False)
         self.create_tables()
+        self.queue = queue.Queue()
+        self.thread = threading.Thread(target=self.process_queue)
+        self.thread.start()
 
     def create_tables(self):
         with self.conn:
             self.conn.execute("""
             CREATE TABLE IF NOT EXISTS order_book (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
                 pair TEXT,
                 type TEXT,
                 price REAL,
@@ -32,6 +39,7 @@ class DatabaseManager:
 
             self.conn.execute("""
             CREATE TABLE IF NOT EXISTS crypto_prices (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
                 time TEXT,
                 pair TEXT,
                 open REAL,
@@ -44,6 +52,21 @@ class DatabaseManager:
             """)
 
     def write_order_book(self, order_book):
+        self.queue.put(('order_book', order_book))
+
+    def write_crypto_prices(self, crypto_prices):
+        self.queue.put(('crypto_prices', crypto_prices))
+
+    def process_queue(self):
+        while True:
+            item = self.queue.get()
+            if item[0] == 'order_book':
+                self._write_order_book(item[1])
+            elif item[0] == 'crypto_prices':
+                self._write_crypto_prices(item[1])
+            self.queue.task_done()
+
+    def _write_order_book(self, order_book):
         num_inserted = 0
         with self.conn:
             for pair, data in order_book.items():
@@ -65,7 +88,7 @@ class DatabaseManager:
                     num_inserted += 1
         logger.info(f"Inserted {num_inserted} records into order_book table.")
 
-    def write_crypto_prices(self, crypto_prices):
+    def _write_crypto_prices(self, crypto_prices):
         num_inserted = 0
         with self.conn:
             for price in crypto_prices:
@@ -97,3 +120,27 @@ class DatabaseManager:
 
     def close(self):
         self.conn.close()
+
+    def remove_duplicates(self):
+        with self.conn:
+            # Remove duplicates from order_book
+            self.conn.execute("""
+            DELETE FROM order_book
+            WHERE rowid NOT IN (
+                SELECT MIN(rowid)
+                FROM order_book
+                GROUP BY pair, type, price, amount, timestamp
+            )
+            """)
+            logger.info("Removed duplicates from order_book table.")
+
+            # Remove duplicates from crypto_prices
+            self.conn.execute("""
+            DELETE FROM crypto_prices
+            WHERE rowid NOT IN (
+                SELECT MIN(rowid)
+                FROM crypto_prices
+                GROUP BY time, pair, open, high, low, close, volumefrom, volumeto
+            )
+            """)
+            logger.info("Removed duplicates from crypto_prices table.")

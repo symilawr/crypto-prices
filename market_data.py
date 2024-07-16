@@ -1,7 +1,7 @@
 import requests
 import time
 import logging
-import sys  # Import sys module
+import sys
 import datetime
 
 logger = logging.getLogger()
@@ -10,7 +10,6 @@ out_hdlr = logging.StreamHandler(sys.stdout)
 out_hdlr.setFormatter(log_format)
 logger.addHandler(out_hdlr)
 logger.setLevel(logging.INFO)
-
 
 class MarketData:
     base_url = "https://min-api.cryptocompare.com/data/v2/histominute"
@@ -21,7 +20,7 @@ class MarketData:
     def __init__(self, db_manager, fsym='BTC', tsym='AUD') -> None:
         self.db_manager = db_manager
         self.api_key = 'dfe6eedee9a82f831aa4e5d25965658c58e537a3c242ed93c1a563f92bf59d2f'
-        self.limit = 2000  # Maximum limit per request
+        self.limit = 100  # Set limit to 100 to fetch the most recent 100 records
         self.fsym = fsym
         self.tsym = tsym
 
@@ -30,62 +29,39 @@ class MarketData:
 
     def get_crypto_data(self, pair: str) -> list:
         all_data = []
-        latest_time = self.db_manager.get_latest_time(
-            pair.replace('/', ''))  # Use the latest time from the database
-
-        if latest_time:
-            to_ts = latest_time
-        else:
-            to_ts = None
 
         try:
             fsym, tsym = pair.split('/')
         except ValueError:
-            logger.error(
-                f"Invalid pair format: {pair}. Expected format is 'BTC/AUD'")
+            logger.error(f"Invalid pair format: {pair}. Expected format is 'BTC/AUD'")
             return all_data
 
-        while True:
-            params = {
-                'fsym': fsym,
-                'tsym': tsym,
-                'limit': self.limit,
-                'api_key': self.api_key
-            }
-            if to_ts:
-                params['toTs'] = to_ts
+        params = {
+            'fsym': fsym,
+            'tsym': tsym,
+            'limit': self.limit,
+            'api_key': self.api_key
+        }
 
-            url = self.base_url
-            logger.info(f"Fetching data from {url} with parameters: {params}")
+        url = self.base_url
+        logger.info(f"Fetching data from {url} with parameters: {params}")
 
-            response = requests.get(url, params=params)
-            if response.status_code == 200:
-                data = response.json()
-                fetched_data = data['Data']['Data']
+        response = requests.get(url, params=params)
+        if response.status_code == 200:
+            data = response.json()
+            fetched_data = data['Data']['Data']
 
-                for item in fetched_data:
-                    # Convert time to datetime and format it
-                    item_time = datetime.datetime.fromtimestamp(
-                        item['time']).strftime('%Y-%m-%d %H:%M:%S')
-                    # Append the pair and formatted time to each data item
-                    item['pair'] = pair
-                    item['time'] = item_time
-                    # Check if the record already exists
-                    if not self.db_manager.record_exists('crypto_prices', item_time, pair):
-                        all_data.append(item)
-
-                if len(fetched_data) < self.limit:
-                    # If we received less data than the limit, we've reached the end
-                    break
-
-                # Set the toTs parameter to the timestamp of the oldest data point minus one
-                to_ts = fetched_data[-1]['time'] - 1
-                to_ts = int(to_ts)  # Convert to integer timestamp
-            else:
-                response.raise_for_status()
-
-            # Pause to respect rate limits
-            time.sleep(1)
+            for item in fetched_data:
+                # Convert time to datetime and format it for storage/display
+                item_time = datetime.datetime.fromtimestamp(item['time']).strftime('%Y-%m-%d %H:%M:%S')
+                # Append the pair and formatted time to each data item
+                item['pair'] = pair
+                item['formatted_time'] = item_time
+                # Check if the record already exists
+                if not self.db_manager.record_exists('crypto_prices', item_time, pair):
+                    all_data.append(item)
+        else:
+            response.raise_for_status()
 
         return all_data
 
@@ -104,12 +80,10 @@ class MarketData:
         if response.status_code == 200:
             self.system_status = response.json()
         else:
-            logger.error(
-                f"Failed to retrieve system status: {response.status_code}")
+            logger.error(f"Failed to retrieve system status: {response.status_code}")
 
     def get_order_book(self, pair: str, count: int = 15) -> dict:
-        url, headers = self._generate_request_body(
-            f"Depth?pair={pair}&count={count}")
+        url, headers = self._generate_request_body(f"Depth?pair={pair}&count={count}")
 
         response = self.session.get(url, headers=headers)
 
@@ -118,11 +92,20 @@ class MarketData:
             if 'result' in response_json:
                 return response_json['result']
             else:
-                logger.error(
-                    "Failed to retrieve order book: 'result' not in response")
+                logger.error("Failed to retrieve order book: 'result' not in response")
                 logger.error(f"Response content: {response_json}")
         else:
-            logger.error(
-                f"Failed to retrieve order book: {response.status_code}")
+            logger.error(f"Failed to retrieve order book: {response.status_code}")
 
         return {}
+
+    def run_order_book_continuously(self, pair: str, count: int = 15, duration: int = 5):
+        while True:
+            start_time = time.time()
+            end_time = start_time + duration
+            while time.time() < end_time:
+                order_book = self.get_order_book(pair, count)
+                logger.info(f"Order book data: {order_book}")
+                self.db_manager.write_order_book(order_book)  # Enqueue database write operation
+                time.sleep(1)  # Fetch order book every second for the duration
+            time.sleep(60 - duration)  # Sleep for the remaining time of the minute
